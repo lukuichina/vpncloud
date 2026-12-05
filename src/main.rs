@@ -37,6 +37,8 @@ pub mod types;
 pub mod wizard;
 #[cfg(feature = "websocket")]
 pub mod wsproxy;
+#[cfg(feature = "websocket")]
+pub mod ws_connector;
 
 use structopt::StructOpt;
 
@@ -827,9 +829,12 @@ fn run_inner() {
     });
     #[cfg(feature = "websocket")]
     if let Some(ws_url) = ws_url {
-        // Dual-role detection: when both --ws-proxy (server) and -l ws:// (client) are configured,
+        // Dual-role detection: when --ws-proxy (server) and -l ws:// (client) are configured,
+        // or when UDP listen entries coexist with WebSocket listen entries (e.g. -l 2600 -l wss://...),
         // use channel mode so both transports share one Cloud and one GenericCloud.
-        if config.ws_proxy.is_some() {
+        let has_ws_listen = config.listen.iter().any(|m| matches!(m, ListenMode::WebSocket { .. }));
+        let has_udp_listen = config.listen.iter().any(|m| matches!(m, ListenMode::Udp { .. }));
+        if config.ws_proxy.is_some() || (has_ws_listen && has_udp_listen) {
             info!("=== ENTERING CHANNEL MODE (WS client + WS proxy server) ===");
 
             // ---- Build UDP sockets from all UDP listen entries (incl. --ws-proxy port) ----
@@ -859,9 +864,33 @@ fn run_inner() {
             let stats_file = None;
 
             // ---- Spawn net + device threads ----
-            let (mut channel_socket, channel_device, _net_stop, _dev_stop, net_tx) =
+            let (channel_socket, channel_device, _net_stop, _dev_stop, net_tx) =
                 spawn_io_threads(udp_sockets, device, None, config.poll_timeout_ms as u64);
             info!("channel mode: spawn_io_threads done");
+
+            // ---- Background WebSocket control plane (phase 2 of the async refactor).
+            // wss:// handshake (DNS + TCP + TLS + WS upgrade) is blocking, so it is done
+            // in a background thread per URL. Finished connections are mounted by the
+            // cloud event loop via `with_ws_channels` + `run_legacy_channel`, never
+            // blocking the data plane on `poll_timeout_ms`.
+            let ws_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (ws_req_tx, ws_res_rx) = crate::ws_connector::spawn_ws_control_worker(
+                NetWake::new().expect("failed to create ctrl wake"),
+                ws_stop.clone(),
+            );
+            let mut ws_idx: u8 = 0;
+            for mode in &config.listen {
+                if let ListenMode::WebSocket { url } = mode {
+                    let transport_id = TransportId::WebSocket(ws_idx);
+                    let _ = ws_req_tx.send(crate::ws_connector::WsConnectRequest {
+                        transport_id,
+                        url: url.clone(),
+                        sni: config.sni.clone(),
+                        insecure: config.insecure,
+                    });
+                    ws_idx += 1;
+                }
+            }
 
             // ---- Spawn WS proxy server FIRST (so it is available even if WS client
             // connection to remote is slow or blocked) ----
@@ -887,62 +916,7 @@ fn run_inner() {
                 });
                 info!("Embedded WebSocket proxy spawned, listening on {} (transparent proxy mode)", ws_proxy_listen);
             }
-            info!("channel mode: WS proxy server started, now creating WS client threads");
-
-            // ---- Spawn WS client threads for each WebSocket listen entry ----
-            let mut ws_idx: u8 = 0;
-            for mode in &config.listen {
-                if let ListenMode::WebSocket { url } = mode {
-                    let socket = if config.insecure {
-                        try_fail!(
-                            ProxyConnection::connect(url, config.sni.as_deref(), true),
-                            "Failed to open socket {}: {}",
-                            url
-                        )
-                    } else {
-                        try_fail!(ProxyConnection::listen(url), "Failed to open socket {}: {}", url)
-                    };
-                    let _ws_proxy_peer = socket
-                        .address()
-                        .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
-                    info!(
-                        "WS socket opened for listen={}, proxy assigned peer={}",
-                        url, _ws_proxy_peer
-                    );
-
-                    let transport_id = TransportId::WebSocket(ws_idx);
-                    let (_ws_tx, ws_cmd_rx) = bounded::<crate::net::NetPacket>(4096);
-                    let ws_stop = _net_stop.clone();
-                    let ws_wake = NetWake::new().expect("failed to create net wake event");
-                    let ws_health = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-
-                    channel_socket.register_transport(
-                        transport_id,
-                        _ws_tx,
-                        ws_wake.clone(),
-                        ws_health.clone(),
-                        None,
-                    );
-
-                    let net_tx_for_ws = net_tx.clone();
-                    thread::Builder::new()
-                        .name(format!("vpncloud-ws-{}", ws_idx))
-                        .spawn(move || {
-                            spawn_ws_thread(
-                                socket,
-                                transport_id,
-                                net_tx_for_ws,
-                                ws_cmd_rx,
-                                ws_stop,
-                                config.poll_timeout_ms as u64,
-                                ws_wake,
-                                ws_health,
-                            )
-                        })
-                        .expect("failed to spawn WS thread");
-                    ws_idx += 1;
-                }
-            }
+            info!("channel mode: WS proxy server started, WS control plane submitting connect jobs");
 
             // ---- Create GenericCloud with ChannelSocket/ChannelDevice ----
             info!("channel mode: creating GenericCloud");
@@ -957,6 +931,7 @@ fn run_inner() {
                             stats_file,
                         );
                     info!("channel mode: GenericCloud created (Tap)");
+                    cloud.with_ws_channels(net_tx.clone(), ws_res_rx);
                     run_ws_channel_mode(&mut cloud, &config, &device_ifname);
                 }
                 Type::Tun => {
@@ -969,6 +944,7 @@ fn run_inner() {
                             stats_file,
                         );
                     info!("channel mode: GenericCloud created (Tun)");
+                    cloud.with_ws_channels(net_tx.clone(), ws_res_rx);
                     run_ws_channel_mode(&mut cloud, &config, &device_ifname);
                 }
             }

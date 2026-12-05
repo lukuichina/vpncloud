@@ -224,6 +224,21 @@ pub trait Socket: AsRawFd + Sized {
         }
         Ok(())
     }
+
+    /// Register an additional outbound transport (e.g. a WebSocket connection
+    /// that the background control plane has finished handshaking) so
+    /// `send_endpoint` can route packets to the correct worker. No-op for
+    /// single-transport sockets.
+    fn register_transport(
+        &mut self,
+        _transport_id: TransportId,
+        _tx: crossbeam_channel::Sender<crate::net::NetPacket>,
+        _wake: crate::channel_io::NetWake,
+        _health: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _local_addr: Option<std::net::SocketAddr>,
+    ) {
+        // No-op by default: plain sockets expose a single, fixed transport.
+    }
 }
 
 #[cfg(windows)]
@@ -319,6 +334,21 @@ pub trait Socket: AsRawSocket + Sized {
             }
         }
         Ok(())
+    }
+
+    /// Register an additional outbound transport (e.g. a WebSocket connection
+    /// that the background control plane has finished handshaking) so
+    /// `send_endpoint` can route packets to the correct worker. No-op for
+    /// single-transport sockets.
+    fn register_transport(
+        &mut self,
+        _transport_id: TransportId,
+        _tx: crossbeam_channel::Sender<crate::net::NetPacket>,
+        _wake: crate::channel_io::NetWake,
+        _health: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        _local_addr: Option<std::net::SocketAddr>,
+    ) {
+        // No-op by default: plain sockets expose a single, fixed transport.
     }
 }
 

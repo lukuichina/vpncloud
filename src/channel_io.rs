@@ -409,6 +409,23 @@ impl Socket for ChannelSocket {
         }
         Ok(())
     }
+
+    fn register_transport(
+        &mut self,
+        transport_id: TransportId,
+        tx: crossbeam_channel::Sender<crate::net::NetPacket>,
+        wake: NetWake,
+        health: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        local_addr: Option<std::net::SocketAddr>,
+    ) {
+        self.transports.insert(transport_id, (tx, wake, health));
+        if let Some(addr) = local_addr {
+            if !self.local_addrs.contains(&addr) {
+                self.local_addrs.push(addr);
+                info!("[CHANNEL_IO] registered WS proxy local address: {}", addr);
+            }
+        }
+    }
 }
 
 /// Windows 上 IPv4 socket 不能发送到 IPv6 地址（WSAEAFNOSUPPORT 10047）。
@@ -1004,28 +1021,9 @@ pub fn spawn_io_threads(
     (channel_socket, channel_device, net_stop, dev_stop, net_tx)
 }
 
-/// Register an additional transport (e.g. WebSocket) on an existing ChannelSocket,
-/// so `send_endpoint` can route packets to the correct worker thread.
+/// Get a clone of the sender for a given transport, used by external components
+/// (e.g. WebSocket proxy server) to inject packets into the Cloud.
 impl ChannelSocket {
-    pub fn register_transport(
-        &mut self,
-        transport_id: TransportId,
-        tx: Sender<NetPacket>,
-        wake: NetWake,
-        health: std::sync::Arc<AtomicBool>,
-        local_addr: Option<SocketAddr>,
-    ) {
-        self.transports.insert(transport_id, (tx, wake, health));
-        if let Some(addr) = local_addr {
-            if !self.local_addrs.contains(&addr) {
-                self.local_addrs.push(addr);
-                info!("[CHANNEL_IO] registered WS proxy local address: {}", addr);
-            }
-        }
-    }
-
-    /// Get a clone of the sender for a given transport, used by external components
-    /// (e.g. WebSocket proxy server) to inject packets into the Cloud.
     pub fn transport_tx(&self, transport_id: TransportId) -> Option<Sender<NetPacket>> {
         self.transports.get(&transport_id).map(|(tx, _, _)| tx.clone())
     }

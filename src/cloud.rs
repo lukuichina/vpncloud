@@ -42,6 +42,11 @@ use crate::{
     util::{addr_nice, bytes_to_hex, resolve, CtrlC, Duration, MsgBuffer, StatsdMsg, Time, TimeSource},
 };
 
+#[cfg(feature = "websocket")]
+use crate::channel_io::{NetWake, spawn_ws_thread};
+#[cfg(feature = "websocket")]
+use crate::ws_connector::WsConnectResult;
+
 pub type Hash = BuildHasherDefault<FnvHasher>;
 
 // Cap on reconnect back-off. Keep this small so a transiently-unreachable peer
@@ -156,6 +161,13 @@ pub struct GenericCloud<D: Device, P: Protocol, S: Socket, TS: TimeSource> {
     port_forwarding: Option<PortForwarding>,
     traffic: TrafficStats,
     beacon_serializer: BeaconSerializer<TS>,
+    /// Out-of-band injector: WebSocket control-plane workers send freshly
+    /// handshaked inbound packets here so the data-plane loop can drain them.
+    #[cfg(feature = "websocket")]
+    ws_inject_tx: Option<crossbeam_channel::Sender<crate::net::NetPacket>>,
+    /// Results of background wss:// handshakes, to be mounted as transports.
+    #[cfg(feature = "websocket")]
+    ws_res_rx: Option<crossbeam_channel::Receiver<crate::ws_connector::WsConnectResult>>,
     _dummy_p: PhantomData<P>,
     _dummy_ts: PhantomData<TS>,
 }
@@ -266,6 +278,10 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
             next_beacon: now,
             next_own_address_reset: now + OWN_ADDRESS_RESET_INTERVAL,
             port_forwarding,
+            #[cfg(feature = "websocket")]
+            ws_inject_tx: None,
+            #[cfg(feature = "websocket")]
+            ws_res_rx: None,
             traffic: TrafficStats::default(),
             beacon_serializer: BeaconSerializer::new(beacon_key),
             crypto,
@@ -275,6 +291,20 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         };
         res.initialize();
         res
+    }
+
+    /// Wire up the out-of-band WebSocket control-plane channels (channel mode
+    /// only). Callers hand freshly handshaked `ProxyConnection`s in via
+    /// `ws_res_rx`, and WS worker threads inject inbound packets via
+    /// `ws_inject_tx`.
+    #[cfg(feature = "websocket")]
+    pub fn with_ws_channels(
+        &mut self,
+        inject_tx: crossbeam_channel::Sender<crate::net::NetPacket>,
+        res_rx: crossbeam_channel::Receiver<crate::ws_connector::WsConnectResult>,
+    ) {
+        self.ws_inject_tx = Some(inject_tx);
+        self.ws_res_rx = Some(res_rx);
     }
 
     #[inline]
@@ -1287,6 +1317,83 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
     }
 
     fn housekeep(&mut self) -> Result<(), Error> {
+        #[cfg(feature = "websocket")]
+        {
+            // Mount any WebSocket transports the background control plane has finished
+            // handshaking. housekeep runs every second, so this catches WS connections
+            // that complete after the run_legacy_channel loop starts, without stalling
+            // the data plane.
+            let pending_ws: Vec<crate::ws_connector::WsConnectResult> =
+                if let Some(rx) = self.ws_res_rx.as_mut() {
+                    let mut v = Vec::new();
+                    while let Ok(ready) = rx.try_recv() {
+                        v.push(ready);
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+            for ready in pending_ws {
+                let transport_id = ready.transport_id;
+                info!(
+                    "housekeep: mounting WS transport {:?} for {}",
+                    transport_id, ready.url
+                );
+                let (_ws_tx, ws_cmd_rx) =
+                    crossbeam_channel::bounded::<crate::net::NetPacket>(4096);
+                let ws_stop =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ws_wake =
+                    NetWake::new().expect("failed to create net wake event");
+                let ws_health =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                self.socket.register_transport(
+                    transport_id,
+                    _ws_tx,
+                    ws_wake.clone(),
+                    ws_health.clone(),
+                    None,
+                );
+                let net_tx_for_ws = self
+                    .ws_inject_tx
+                    .as_ref()
+                    .expect("ws_inject_tx must be set in channel mode")
+                    .clone();
+                let socket = ready.socket;
+                thread::Builder::new()
+                    .name(format!("vpncloud-ws-{:?}", transport_id))
+                    .spawn(move || {
+                        spawn_ws_thread(
+                            socket,
+                            transport_id,
+                            net_tx_for_ws,
+                            ws_cmd_rx,
+                            ws_stop,
+                            200, // housekeep poll interval
+                            ws_wake,
+                            ws_health,
+                        )
+                    })
+                    .expect("failed to spawn WS thread");
+                info!(
+                    "housekeep: WS transport {:?} mounted for {}",
+                    transport_id, ready.url
+                );
+                // WS transport just mounted. Clear any pending inits that were sent
+                // via the wrong transport (e.g. UDP before WS was ready) so they can
+                // be re-initiated via the newly available WebSocket transport.
+                self.pending_inits.retain(|ep, _| ep.transport == transport_id);
+                let addrs: Vec<SocketAddr> = self
+                    .reconnect_peers
+                    .iter()
+                    .flat_map(|e| e.resolved.iter().copied())
+                    .collect();
+                for addr in addrs {
+                    let _ = self.connect_sock(addr);
+                }
+            }
+        }
+
         let now = TS::now();
         let mut buffer = MsgBuffer::new(SPACE_BEFORE);
         let mut del: SmallVec<[NodeId; 3]> = SmallVec::new();
@@ -3063,7 +3170,86 @@ impl<D: Device, P: Protocol, S: Socket, TS: TimeSource> GenericCloud<D, P, S, TS
         const MAX_CONSECUTIVE_SOCKET_EVENTS: u32 = 10;
         const MAX_CONSECUTIVE_DEVICE_EVENTS: u32 = 10;
 
-        loop {
+    loop {
+        #[cfg(feature = "websocket")]
+        {
+            // Mount any WebSocket transports the background control plane has finished
+            // handshaking. Check every iteration so WS transports that complete
+            // after the loop starts are mounted without stalling the data plane.
+            // Drain all pending results first (rx borrows self.ws_res_rx), then
+            // mount outside the if-let to avoid a second mutable borrow of self.
+            let pending_ws: Vec<crate::ws_connector::WsConnectResult> =
+                if let Some(rx) = self.ws_res_rx.as_mut() {
+                    let mut v = Vec::new();
+                    while let Ok(ready) = rx.try_recv() {
+                        v.push(ready);
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+            for ready in pending_ws {
+                let transport_id = ready.transport_id;
+                info!(
+                    "run_legacy_channel: mounting WS transport {:?} for {}",
+                    transport_id, ready.url
+                );
+                let (_ws_tx, ws_cmd_rx) =
+                    crossbeam_channel::bounded::<crate::net::NetPacket>(4096);
+                let ws_stop =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ws_wake =
+                    NetWake::new().expect("failed to create net wake event");
+                let ws_health =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                self.socket.register_transport(
+                    transport_id,
+                    _ws_tx,
+                    ws_wake.clone(),
+                    ws_health.clone(),
+                    None,
+                );
+                let net_tx_for_ws = self
+                    .ws_inject_tx
+                    .as_ref()
+                    .expect("ws_inject_tx must be set in channel mode")
+                    .clone();
+                let poll_ms = poll_timeout_ms as u64;
+                let socket = ready.socket;
+                thread::Builder::new()
+                    .name(format!("vpncloud-ws-{:?}", transport_id))
+                    .spawn(move || {
+                        spawn_ws_thread(
+                            socket,
+                            transport_id,
+                            net_tx_for_ws,
+                            ws_cmd_rx,
+                            ws_stop,
+                            poll_ms,
+                            ws_wake,
+                            ws_health,
+                        )
+                    })
+                    .expect("failed to spawn WS thread");
+                info!(
+                    "run_legacy_channel: WS transport {:?} mounted for {}",
+                    transport_id, ready.url
+                );
+                // WS transport just mounted. Clear any pending inits that were sent
+                // via the wrong transport (e.g. UDP before WS was ready) so they can
+                // be re-initiated via the newly available WebSocket transport.
+                self.pending_inits.retain(|ep, _| ep.transport == transport_id);
+                let addrs: Vec<SocketAddr> = self
+                    .reconnect_peers
+                    .iter()
+                    .flat_map(|e| e.resolved.iter().copied())
+                    .collect();
+                for addr in addrs {
+                    let _ = self.connect_sock(addr);
+                }
+            }
+        }
+
             // Drain socket channel first (fair scheduling)
             if self.socket.pending() > 0 {
                 event_count += 1;
