@@ -46,7 +46,9 @@ somewhat stable state. VpnCloud features the following functionality:
 ### `--ws-proxy` behavior
 
 When `--ws-proxy` is given, an embedded WebSocket proxy runs in the same
-process alongside the VPN UDP listener:
+process alongside the VPN UDP listener. The proxy is started in both regular
+(UDP) mode and WebSocket (WSS) mode, so it can be used as a relay even when
+the node itself connects to an upstream peer via `wss://`:
 
 * `--ws-proxy 127.0.0.1:8080` — proxy listens on `127.0.0.1:8080`
 * `--ws-proxy :8080` or `--ws-proxy 8080` — IP part may be omitted,
@@ -60,6 +62,47 @@ Example:
 $> vpncloud --ws-proxy :8080 --password mysecret --ip 10.0.0.1/24
 # UDP listens on 0.0.0.0:8080, WS proxy listens on 0.0.0.0:8080
 ```
+
+### WS proxy server + WS client dual role (channel mode)
+
+When both `--ws-proxy` (WebSocket proxy **server**) and `-l wss://` / `ws://`
+(WebSocket **client**) are given in the same process, vpnCloud enters channel
+mode: both transports share one `GenericCloud` and one event loop.
+
+```sh
+# Node acts as both:
+#   - WS proxy server on :2600 (accepts WS client connections from other nodes)
+#   - WS client to vc2.swings.one (connects to an upstream WS proxy)
+$> vpncloud --ip 10.99.0.2 --ipv6 fd03::2 \
+    -l 2600 --ws-proxy 2600 \
+    -l wss://vc2.swings.one -c 127.0.0.1:808 \
+    -p 123
+```
+
+Behavior:
+
+* `--ws-proxy 2600` — UDP and WS proxy server listen on port 2600. Remote nodes
+  can connect via `-l ws://<this-node>:2600` and their traffic is tunneled
+  through this node's Cloud.
+* `-l wss://vc2.swings.one` — WS client connects to an upstream WS proxy
+  (e.g. via cloudflare tunnel). Traffic from this node to upstream peers is
+  carried over the WS tunnel.
+* `-c 127.0.0.1:808` — explicit UDP connect target. Loopback targets are routed
+  through WebSocket transports only (never UDP loopback), so `-c 127.0.0.1:PORT`
+  reliably reaches a local WS proxy server.
+
+The WS proxy server is started **before** the WS client, so it is available for
+incoming connections even if the upstream WS client connection is slow or
+temporarily blocked.
+
+### WebSocket Reconnection
+
+When running in WebSocket proxy mode (`--ws-proxy`), vpnCloud automatically
+reconnects if the WebSocket connection is lost (network blip, proxy restart,
+etc.). The underlying TCP/WebSocket connection is re-established and the peer
+connection is re-initiated via the standard handshake — no manual restart
+required. Reconnection uses a 5-second retry interval to avoid hammering a
+downstream proxy.
 
 ### `--sni` (custom TLS SNI / HTTP Host header for wss://)
 
@@ -148,6 +191,39 @@ $> vpncloud --ip 10.0.0.1/24 -p mysecret --peer REMOTE_HOST:PORT
 
 For dual-stack operation (both IPv4 and IPv6 on the same TUN device), configure the second address via the `--ifup` script or config file, since `--ip` accepts a single address.
 
+**Dual-stack with `--ip` and `--ipv6`:**
+When both `--ip` and `--ipv6` are given, vpnCloud configures both an IPv4 and an IPv6 address on the TUN device. Both addresses are auto-claimed (`/32` for IPv4, `/128` for IPv6) so direct peer communication works without additional `--claim`:
+
+```sh
+$> vpncloud --ip 10.0.0.1/24 --ipv6 fd03::3 -p mysecret --peer REMOTE_HOST:PORT
+```
+
+The `--advertise-addresses` option can be used to publish additional addresses to peers (e.g. for multi-homed nodes):
+
+```sh
+$> vpncloud --ip 10.0.0.1/24 --ipv6 fd03::3 --advertise-addresses 10.0.0.1,fd03::3 -p mysecret
+```
+
+**Automatic address discovery with `--advertise_auto` (default: off):**
+Instead of listing addresses manually, `--advertise_auto` makes vpnCloud enumerate the
+unicast IPv4/IPv6 addresses of all local *active* network cards and advertise them:
+
+```sh
+$> vpncloud --ip 10.0.0.1/24 --ipv6 fd03::3 --advertise_auto -p mysecret --peer REMOTE_HOST:PORT
+```
+
+The enumeration deliberately skips:
+- loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`) and link-local
+  (`169.254.0.0/16`, `fe80::/10`) addresses, which are not routable to peers;
+- the vpnCloud virtual interface itself (`vpncloud0`), so the tunnel addresses
+  (e.g. `10.0.0.1`, `fd03::3`) are never advertised back to peers (no self-loop).
+
+This is useful on multi-homed nodes (LAN + a mesh/VPN interface + public IPv6):
+peers learn every reachable address without hand-maintaining `--advertise-addresses`.
+It is disabled by default; the previous behaviour (`--advertise-addresses` or the
+kernel route lookup toward each peer) is unchanged.
+
+
 ### Authentication: `--password` vs `--private-key`/`--public-key`
 
 vpnCloud supports two authentication methods:
@@ -225,3 +301,101 @@ contributions are very welcome:
 
 ### Semantic Versioning
 This project uses [semantic versioning](http://semver.org).
+
+---
+
+## Windows Support (MVP)
+
+VpnCloud now has experimental Windows support via Wintun. The Windows build
+uses a separate device implementation (`WintunDevice`) and a Windows-specific
+poll/wait mechanism (`WindowsWait` based on `WSAEventSelect` + `WFMO`).
+
+### Building on Windows
+
+```sh
+cargo build --release --no-default-features --features nat,websocket
+```
+
+Prerequisites:
+- [Wintun](https://wintun.net/) driver installed
+- Rust toolchain for `x86_64-pc-windows-gnu`
+- `wintun` and `windows-sys` crates (declared under `[target.'cfg(windows)'.dependencies]`)
+
+### Running on Windows
+
+```sh
+vpncloud.exe --ip 10.0.0.1/24 --password mysecret --peer REMOTE_HOST:PORT
+```
+
+Note: `--daemonize`, `--user`, `--group`, and Unix-only privilege dropping are not
+supported on Windows. Use task scheduling or a service wrapper instead.
+
+### Known Limitations
+
+- TUN only (IP layer); TAP (Ethernet) is not supported on Windows
+- Wintun 0.5.1 does not support overlapped I/O, so the device thread still uses
+  event-driven polling (not IOCP)
+- `--ws-proxy` on Windows uses the legacy single-threaded event loop
+---
+
+## `--poll-timeout-ms` (event loop wait timeout)
+
+Controls how long the event loop waits for socket/device activity when idle.
+Lower values reduce latency but increase CPU usage; higher values reduce CPU
+but add latency. Default: `50` ms.
+
+```sh
+$> vpncloud --poll-timeout-ms 5 --ip 10.0.0.1/24 -p mysecret
+```
+
+## `--mtu` (TUN/TAP interface MTU)
+
+Sets the MTU for the virtual TUN/TAP interface. When omitted, the MTU is derived
+automatically from the default route MTU minus crypto/encapsulation overhead.
+
+On **Windows**, a fixed MTU of `1380` is used by default. This accounts for the
+additional overhead introduced by WebSocket framing and cloudflared (HTTP/2 /
+QUIC) encapsulation, which can push the outer packet size beyond the physical
+NIC MTU (typically 1500) and trigger IP fragmentation. Fragmentation in turn
+causes packet loss and increased latency.
+
+```sh
+# Explicit MTU (recommended for Windows + cloudflared)
+$> vpncloud --mtu 1380 --ip 10.0.0.1/24 -p mysecret
+
+# Auto-derive from default route (Linux default)
+$> vpncloud --ip 10.0.0.1/24 -p mysecret
+```
+
+## `--advertise_auto` (automatic local address discovery)
+
+When enabled (`false` by default), vpnCloud actively enumerates the unicast
+IPv4/IPv6 addresses of every **active** local network card and advertises them to
+peers — no need to maintain `--advertise-addresses` by hand on multi-homed hosts
+(LAN + a mesh/VPN interface + public IPv6).
+
+```sh
+$> vpncloud --ip 10.0.0.1/24 --ipv6 fd03::3 --advertise_auto -p mysecret --peer REMOTE_HOST:PORT
+```
+
+Filtered out automatically (never advertised):
+
+- loopback (`127.0.0.0/8`, `::1`) and unspecified (`0.0.0.0`, `::`) addresses;
+- link-local addresses (`169.254.0.0/16`, `fe80::/10`), not routable to peers;
+- interfaces that are down (`is_up() == false`);
+- **the vpnCloud virtual interface itself (`vpncloud0`)** — the tunnel addresses
+  (e.g. `10.0.0.1`, `fd03::3`) are never advertised back to peers (no self-loop).
+
+When the flag is off, behaviour is unchanged (explicit `--advertise-addresses`
+or the kernel route lookup toward each peer).
+
+## `--allow-snat` (SNAT/NAT address change handling)
+
+When enabled (default), vpnCloud tolerates source NAT/NAT address rewriting
+between peers. When set to `false`, vpnCloud uses a stricter peer matching
+algorithm that prefers the peer's claimed listening address over the observed
+transport source address, which is more robust in certain NAT scenarios.
+
+```sh
+$> vpncloud --allow-snat=false --ip 10.0.0.1/24 -p mysecret
+```

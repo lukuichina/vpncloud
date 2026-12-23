@@ -14,11 +14,11 @@ use std::{
 
 pub use crate::{
     cloud::GenericCloud,
-    config::{Config, CryptoConfig},
+    config::{Config, CryptoConfig, ListenMode},
     device::{MockDevice, Type},
     net::MockSocket,
     payload::{Frame, Packet, Protocol},
-    util::{MockTimeSource, Time, TimeSource},
+    util::{MockTimeSource, Time, TimeSource, set_machine_id_override},
 };
 
 static INIT_LOGGER: Once = Once::new();
@@ -81,14 +81,24 @@ impl<P: Protocol> Simulator<P> {
     pub fn add_node(&mut self, nat: bool, config: &Config) -> SocketAddr {
         let mut config = config.clone();
         MockSocket::set_nat(nat);
-        config.listen = format!("[::]:{}", self.next_port);
-        let addr = config.listen.parse::<SocketAddr>().unwrap();
+        config.listen = vec![ListenMode::Udp(
+            format!("[::]:{}", self.next_port).parse::<SocketAddr>().unwrap(),
+        )];
+        let addr = match &config.listen[0] {
+            ListenMode::Udp(a) => *a,
+            ListenMode::WebSocket { .. } => unreachable!(),
+        };
         if config.crypto.password.is_none() && config.crypto.private_key.is_none() {
             config.crypto.password = Some("test123".to_string())
         }
         DebugLogger::set_node(self.next_port as usize);
         self.next_port += 1;
+        // Give each simulated node a distinct machine id so password-mode
+        // node_ids are unique (real deployments are separate machines).
+        let sim_machine = format!("sim-machine-{}", addr);
+        set_machine_id_override(Some(sim_machine));
         let node = TestNode::new(&config, MockSocket::new(addr), MockDevice::new(), None, None);
+        set_machine_id_override(None);
         DebugLogger::set_node(0);
         self.nodes.insert(addr, node);
         addr

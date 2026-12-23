@@ -98,6 +98,7 @@ impl OldConfigFile {
                 private_key: None,
                 public_key: None,
                 trusted_keys: vec![],
+                rotate_interval: 0,
             },
             device: Some(ConfigFileDevice {
                 fix_rp_filter: None,
@@ -114,6 +115,7 @@ impl OldConfigFile {
             advertise_addresses: None,
             keepalive: self.keepalive,
             listen: self.listen.or(self.port.map(|p| format!("{}", p))),
+            listens: None,
             mode: self.mode,
             ws_proxy: None,
             insecure: None,

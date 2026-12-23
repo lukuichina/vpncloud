@@ -6,11 +6,12 @@ use super::{
 use crate::{
     error::Error,
     types::NodeId,
-    util::{from_base62, to_base62, MsgBuffer},
+    util::{from_base62, to_base62, MsgBuffer, get_machine_id},
 };
 use ring::{
     aead::{self, Algorithm, LessSafeKey, UnboundKey},
     agreement::{EphemeralPrivateKey, UnparsedPublicKey},
+    digest,
     pbkdf2,
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair, ED25519_PUBLIC_KEY_LEN},
@@ -34,11 +35,28 @@ const SPEED_TEST_TIME: f32 = 0.02;
 #[cfg(not(test))]
 const SPEED_TEST_TIME: f32 = 0.1;
 
-const ROTATE_INTERVAL: usize = 120;
+// Periodic key rotation interval, in ticks (ticks == seconds here, since
+// every_second() is driven once per housekeep). Rotation was previously
+// disabled (usize::MAX) because a lost/reordered rotation frame could desync
+// the peers' key slots and cause "Failed to decrypt". Two changes make it
+// safe again: (1) the NodeId-primary refactor no longer rebuilds peer.crypto
+// on address change, so rotation state survives roaming; (2) the CryptoCore
+// key ring was widened 4->8 slots so an in-flight key cannot be evicted by a
+// single lost/retransmitted rotation within its recovery window.
+// The rotation period is set at runtime via --rotate-interval (0 = disabled).
 
 pub trait Payload: Debug + PartialEq + Sized {
     fn write_to(&self, buffer: &mut MsgBuffer);
     fn read_from<R: Read>(r: R) -> Result<Self, Error>;
+    /// Returns a default/empty payload. Used when completing a handshake
+    /// without a crypto core (peer already completed init as initiator).
+    /// Default implementation tries to read from empty data.
+    fn default_payload() -> Self {
+        use std::io::Cursor;
+        Self::read_from(Cursor::new(&[])).unwrap_or_else(|_| {
+            panic!("Payload::default_payload() not implemented for this type")
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -55,13 +73,18 @@ pub struct Config {
     pub public_key: Option<String>,
     pub trusted_keys: Vec<String>,
     pub algorithms: Vec<String>,
+    /// Periodic key rotation interval in seconds (0 = disabled). Driven once
+    /// per second from the housekeep loop. Configurable at runtime via
+    /// `--rotate-interval` so rotation can be toggled without recompiling.
+    pub rotate_interval: usize,
 }
 
 pub struct Crypto {
-    node_id: NodeId,
+    pub node_id: NodeId,
     key_pair: Arc<Ed25519KeyPair>,
     trusted_keys: Arc<[Ed25519PublicKey]>,
     algorithms: Algorithms,
+    rotate_interval: usize,
 }
 
 impl Crypto {
@@ -86,7 +109,7 @@ impl Crypto {
         Ok((unencrypted, algos))
     }
 
-    pub fn new(node_id: NodeId, config: &Config) -> Result<Self, Error> {
+    pub fn new(config: &Config) -> Result<Self, Error> {
         let key_pair = if let Some(priv_key) = &config.private_key {
             if let Some(pub_key) = &config.public_key {
                 Self::parse_keypair(priv_key, pub_key)?
@@ -97,6 +120,15 @@ impl Crypto {
             Self::keypair_from_password(password)
         } else {
             return Err(Error::InvalidConfig("Either private_key or password must be set"));
+        };
+        // Derive deterministic node_id:
+        // - If private_key configured: use its public key (user ensures uniqueness)
+        // - If only password: include machine_id to avoid collisions across nodes sharing password
+        let node_id = if config.private_key.is_some() {
+            Self::derive_node_id(key_pair.public_key().as_ref())
+        } else {
+            let machine_id = get_machine_id();
+            Self::derive_node_id_with_salt(key_pair.public_key().as_ref(), Some(&machine_id))
         };
         let mut trusted_keys = vec![];
         for tn in &config.trusted_keys {
@@ -126,11 +158,13 @@ impl Crypto {
                 speeds.into_iter().map(|(a, s)| format!("{}: {:.1} MiB/s", a, s)).collect::<Vec<_>>().join(", ")
             );
         }
+        info!("Key rotation interval: {}s (0 = disabled)", config.rotate_interval);
         Ok(Self {
             node_id,
             key_pair: Arc::new(key_pair),
             trusted_keys: trusted_keys.into_boxed_slice().into(),
             algorithms: algos,
+            rotate_interval: config.rotate_interval,
         })
     }
 
@@ -161,6 +195,29 @@ impl Crypto {
         let mut key = [0; 32];
         pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, NonZeroU32::new(4096).unwrap(), SALT, password.as_bytes(), &mut key);
         Ed25519KeyPair::from_seed_unchecked(&key).unwrap()
+    }
+
+    /// Derive deterministic node_id from Ed25519 public key (SHA256, first 16 bytes)
+    fn derive_node_id(public_key: &[u8]) -> NodeId {
+        assert_eq!(public_key.len(), ED25519_PUBLIC_KEY_LEN);
+        let hash = digest::digest(&digest::SHA256, public_key);
+        let mut node_id = [0u8; 16];
+        node_id.clone_from_slice(&hash.as_ref()[..16]);
+        node_id
+    }
+
+    /// Derive node_id from public key + unique salt (for password-only configs to avoid collisions)
+    fn derive_node_id_with_salt(public_key: &[u8], salt: Option<&str>) -> NodeId {
+        assert_eq!(public_key.len(), ED25519_PUBLIC_KEY_LEN);
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(public_key);
+        if let Some(s) = salt {
+            ctx.update(s.as_bytes());
+        }
+        let hash = ctx.finish();
+        let mut node_id = [0u8; 16];
+        node_id.clone_from_slice(&hash.as_ref()[..16]);
+        node_id
     }
 
     fn parse_keypair(privkey: &str, pubkey: &str) -> Result<Ed25519KeyPair, Error> {
@@ -200,6 +257,7 @@ impl Crypto {
             self.key_pair.clone(),
             self.trusted_keys.clone(),
             self.algorithms.clone(),
+            self.rotate_interval,
         )
     }
 }
@@ -221,12 +279,18 @@ pub struct PeerCrypto<P: Payload> {
     unencrypted: bool,
     core: Option<CryptoCore>,
     rotate_counter: usize,
+    /// Rotation period in ticks (~seconds); 0 disables rotation.
+    rotate_interval: usize,
+    /// Role we played in the completed handshake: Some(true) if we were the
+    /// initiator (we sent PING), Some(false) if responder. Used for
+    /// deterministic simultaneous-open tie-breaking. None until init succeeds.
+    initiator: Option<bool>,
 }
 
 impl<P: Payload> PeerCrypto<P> {
     pub fn new(
         node_id: NodeId, init_payload: P, key_pair: Arc<Ed25519KeyPair>, trusted_keys: Arc<[Ed25519PublicKey]>,
-        algorithms: Algorithms,
+        algorithms: Algorithms, rotate_interval: usize,
     ) -> Self {
         Self {
             node_id,
@@ -235,6 +299,8 @@ impl<P: Payload> PeerCrypto<P> {
             unencrypted: false,
             core: None,
             rotate_counter: 0,
+            rotate_interval,
+            initiator: None,
         }
     }
 
@@ -281,6 +347,18 @@ impl<P: Payload> PeerCrypto<P> {
         self.core.is_some()
     }
 
+    /// Current handshake stage (only meaningful while `has_init()` is true).
+    /// Returns 0 once the handshake has completed.
+    pub fn stage(&self) -> u8 {
+        self.init.as_ref().map(|i| i.stage()).unwrap_or(0)
+    }
+
+    /// Role in the completed handshake: Some(true) = we were initiator,
+    /// Some(false) = we were responder, None = not negotiated yet.
+    pub fn is_initiator(&self) -> Option<bool> {
+        self.initiator
+    }
+
     pub fn algorithm_name(&self) -> &'static str {
         if let Some(ref core) = self.core {
             let algo = core.algorithm();
@@ -306,15 +384,26 @@ impl<P: Payload> PeerCrypto<P> {
         match result {
             InitResult::Continue => Ok(MessageResult::Reply),
             InitResult::Success { peer_payload, is_initiator } => {
+                let unencrypted_planned = self.get_init()?.selected_algorithm().is_none();
+                self.initiator = Some(is_initiator);
+                debug!(
+                    "Crypto init success: is_initiator={}, unencrypted_planned={}",
+                    is_initiator, unencrypted_planned
+                );
                 self.core = self.get_init()?.take_core();
                 if self.core.is_none() {
                     self.unencrypted = true;
                 }
-                if self.get_init()?.stage() == init::CLOSING {
+                let stage_after = self.get_init()?.stage();
+                if stage_after == init::CLOSING {
+                    debug!("Crypto init: stage CLOSING after success, clearing init state (is_initiator={})", is_initiator);
                     self.init = None
+                } else {
+                    debug!("Crypto init: keeping init state at stage={} (is_initiator={})", stage_after, is_initiator);
                 }
                 if self.core.is_some() {
                     self.rotation = Some(RotationState::new(!is_initiator, buffer));
+                    debug!("Initialized rotation state: is_initiator={}, reply_len={}", is_initiator, buffer.len());
                 }
                 if !is_initiator {
                     if self.unencrypted {
@@ -333,11 +422,15 @@ impl<P: Payload> PeerCrypto<P> {
         if self.unencrypted {
             return Ok(());
         }
+        debug!("Handling rotation payload: {} bytes", data.len());
         if let Some(rot) = self.get_rotation()?.handle_message(data)? {
             let core = self.get_core()?;
             let algo = core.algorithm();
             let key = LessSafeKey::new(UnboundKey::new(algo, &rot.key[..algo.key_len()]).unwrap());
+            debug!("Applying rotated key: id={}, use_for_sending={}", rot.id, rot.use_for_sending);
             core.rotate_key(key, rot.id, rot.use_for_sending);
+        } else {
+            debug!("Rotation payload processed: no key ready/applied");
         }
         Ok(())
     }
@@ -370,12 +463,13 @@ impl<P: Payload> PeerCrypto<P> {
             self.handle_init_message(buffer)
         } else {
             // HOT PATH
-            debug!("Received encrypted message");
+            debug!("Received encrypted message: {} bytes", buffer.len());
             self.decrypt_message(buffer)?;
             let msg_type = buffer.take_prefix();
+            debug!("Decrypted message type={}", msg_type);
             if msg_type == MESSAGE_TYPE_ROTATION {
                 // COLD PATH
-                debug!("Received rotation message");
+                debug!("Received rotation message (decrypted)");
                 self.handle_rotate_message(buffer.buffer())?;
                 buffer.clear();
                 Ok(MessageResult::None)
@@ -408,8 +502,12 @@ impl<P: Payload> PeerCrypto<P> {
             return Ok(MessageResult::Reply);
         }
         if let Some(ref mut rotate) = self.rotation {
+            // rotate_interval == 0 disables periodic rekeying (configurable via --rotate-interval).
+            if self.rotate_interval == 0 {
+                return Ok(MessageResult::None);
+            }
             self.rotate_counter += 1;
-            if self.rotate_counter >= ROTATE_INTERVAL {
+            if self.rotate_counter >= self.rotate_interval {
                 self.rotate_counter = 0;
                 if let Some(rot) = rotate.cycle(out) {
                     let core = self.get_core()?;
@@ -440,10 +538,7 @@ mod tests {
     use crate::types::NODE_ID_BYTES;
 
     fn create_node(config: &Config) -> PeerCrypto<Vec<u8>> {
-        let rng = SystemRandom::new();
-        let mut node_id = [0; NODE_ID_BYTES];
-        rng.fill(&mut node_id).unwrap();
-        let crypto = Crypto::new(node_id, config).unwrap();
+        let crypto = Crypto::new(config).unwrap();
         crypto.peer_instance(vec![])
     }
 

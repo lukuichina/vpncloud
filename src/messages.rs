@@ -23,13 +23,13 @@ pub const MESSAGE_TYPE_CLOSE: u8 = 0xff;
 pub type AddrList = SmallVec<[SocketAddr; 4]>;
 pub type PeerList = SmallVec<[PeerInfo; 16]>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct PeerInfo {
     pub node_id: Option<NodeId>,
     pub addrs: AddrList,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct NodeInfo {
     pub node_id: NodeId,
     pub peers: PeerList,
@@ -261,5 +261,15 @@ impl Payload for NodeInfo {
 
     fn read_from<R: Read>(r: R) -> Result<Self, Error> {
         Self::decode(r)
+    }
+
+    fn default_payload() -> Self {
+        NodeInfo {
+            node_id: [0u8; NODE_ID_BYTES],
+            peers: SmallVec::new(),
+            claims: SmallVec::new(),
+            peer_timeout: None,
+            addrs: SmallVec::new(),
+        }
     }
 }

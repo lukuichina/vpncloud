@@ -5,13 +5,96 @@
 use super::{device::Type, types::Mode, util::run_cmd, util::Duration};
 pub use crate::crypto::Config as CryptoConfig;
 
-use std::{cmp::max, collections::HashMap, ffi::OsStr, process, thread};
+use std::{
+    cmp::{max, min},
+    collections::HashMap,
+    ffi::OsStr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    process, thread,
+};
 use structopt::{clap::Shell, StructOpt};
 
-pub const DEFAULT_PEER_TIMEOUT: u16 = 300;
+pub const DEFAULT_PEER_TIMEOUT: u16 = 3600;
 pub const DEFAULT_PORT: u16 = 3210;
 
-#[derive(Deserialize, Debug, PartialEq, Clone)]
+/// 单个监听入口的传输类型与地址。`--listen` 可重复配置，每个入口独立。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListenMode {
+    /// WebSocket 代理客户端（ws:// 或 wss://）
+    WebSocket { url: String },
+    /// UDP 服务端（udp:// 前缀可选，兼容 plain IP:PORT）
+    Udp(SocketAddr),
+}
+
+/// 解析单个 --listen 值为 ListenMode。
+/// 规则：ws:// / wss:// -> WebSocket；udp:// 剥离后或 plain IP:PORT -> UDP。
+pub fn parse_listen_mode(value: &str) -> Result<ListenMode, String> {
+    if value.starts_with("ws://") || value.starts_with("wss://") {
+        return Ok(ListenMode::WebSocket { url: value.to_string() });
+    }
+    let plain = value.strip_prefix("udp://").unwrap_or(value);
+    // Support bare port number (e.g. "-l 2600").
+    // On Windows, default to IPv4 wildcard (0.0.0.0) to avoid dual-stack socket
+    // issues where IPv4 packets from certain sources don't trigger FD_READ.
+    // Users can explicitly use "[::]:port" for IPv6 dual-stack.
+    #[cfg(windows)]
+    let default_ip = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    #[cfg(not(windows))]
+    let default_ip = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    if let Ok(port) = plain.parse::<u16>() {
+        return Ok(ListenMode::Udp(SocketAddr::new(default_ip, port)));
+    }
+    let addr = plain
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("Invalid listen address '{value}': {e}"))?;
+    Ok(ListenMode::Udp(addr))
+}
+
+/// 取第一个监听入口的本地 SocketAddr（供旧逻辑过渡使用；主机地址由 advertise 字段控制）。
+pub fn first_listen_addr(modes: &[ListenMode]) -> Option<SocketAddr> {
+    modes.iter().find_map(|m| match m {
+        ListenMode::Udp(addr) => Some(*addr),
+        ListenMode::WebSocket { .. } => None,
+    })
+}
+
+/// 取第一个 UDP 入口地址（供单 socket 旧代码过渡）；无则 None。
+pub fn first_udp_addr(modes: &[ListenMode]) -> Option<SocketAddr> {
+    first_listen_addr(modes)
+}
+
+/// 取第一个 WebSocket 入口 URL。
+pub fn first_ws_url(modes: &[ListenMode]) -> Option<String> {
+    modes.iter().find_map(|m| match m {
+        ListenMode::Udp(_) => None,
+        ListenMode::WebSocket { url } => Some(url.clone()),
+    })
+}
+
+/// 是否包含任意 WebSocket 入口。
+pub fn has_websocket(modes: &[ListenMode]) -> bool {
+    modes.iter().any(|m| matches!(m, ListenMode::WebSocket { .. }))
+}
+
+/// 把监听入口列表格式化为逗号分隔字符串（供配置向导/日志使用）。
+pub fn listen_modes_to_str(modes: &[ListenMode]) -> String {
+    modes
+        .iter()
+        .map(|m| match m {
+            ListenMode::Udp(addr) => addr.to_string(),
+            ListenMode::WebSocket { url } => url.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+/// Upper bound (seconds) for the derived keepalive interval. Without this cap a
+/// large peer-timeout (e.g. 3600s) yields a ~29-minute keepalive, so a peer that
+/// silently restarts (losing all state) is not noticed until far too late. A
+/// short keepalive makes the restarted side self-heal quickly via the
+/// "non-init message from unknown peer" path.
+pub const KEEPALIVE_MAX: Duration = 10;
+
+#[derive(Debug, PartialEq, Clone)]
 pub struct Config {
     pub device_type: Type,
     pub device_name: String,
@@ -25,6 +108,11 @@ pub struct Config {
     /// --sni overrides the TLS SNI and HTTP Host header to this value.
     pub sni: Option<String>,
     pub advertise_addresses: Vec<String>,
+    /// When true, actively enumerate local ACTIVE network cards' IPv4/IPv6
+    /// unicast addresses in reset_own_addresses() and advertise them,
+    /// filtering out our own virtual tunnel interface (vpncloud0) to avoid
+    /// advertising the tunnel IPs back to peers (self-loop).
+    pub advertise_auto: bool,
     pub ifup: Option<String>,
     pub ifdown: Option<String>,
 
@@ -33,7 +121,9 @@ pub struct Config {
     /// Skip TLS certificate verification for wss:// connections
     pub insecure: bool,
 
-    pub listen: String,
+    /// 所有监听入口（UDP 和/或 WebSocket）。`--listen` 可重复；
+    /// 默认监听 UDP 3210，与旧版行为一致。
+    pub listen: Vec<ListenMode>,
     pub ws_proxy: Option<String>,
     pub peers: Vec<String>,
     pub peer_timeout: Duration,
@@ -44,6 +134,19 @@ pub struct Config {
     pub beacon_password: Option<String>,
     pub mode: Mode,
     pub switch_timeout: Duration,
+    /// Poll wait timeout in milliseconds for the event loop (socket + device)
+    pub poll_timeout_ms: u32,
+    /// Allow SNAT/NAT address change handling (default: true). When false, use new SNAT peer matching logic.
+    pub allow_snat: bool,
+    /// Do not dial peers learned via peer-list gossip. When true, this node only
+    /// keeps connections it explicitly initiated (--connect) and lets the hub's
+    /// broad claims route inter-node traffic through the hub (star topology).
+    pub no_direct_peers: bool,
+    /// MTU for the virtual TUN/TAP interface. When None, MTU is derived
+    /// automatically from the default route MTU minus crypto/encapsulation overhead.
+    /// On Windows, a fixed MTU (e.g. 1380) is recommended to avoid IP fragmentation
+    /// when traffic passes through WebSocket + cloudflared (HTTP/2 / QUIC).
+    pub mtu: Option<usize>,
     pub claims: Vec<String>,
     pub auto_claim: bool,
     pub port_forwarding: bool,
@@ -69,11 +172,16 @@ impl Default for Config {
             ipv6: None,
             sni: None,
             advertise_addresses: vec![],
+            advertise_auto: false,
             ifup: None,
             ifdown: None,
-            crypto: CryptoConfig::default(),
+            crypto: {
+                let mut c = CryptoConfig::default();
+                c.rotate_interval = 120; // 120s default rotation (was 0 = disabled)
+                c
+            },
             insecure: false,
-            listen: "3210".to_string(),
+            listen: vec![ListenMode::Udp("0.0.0.0:3210".parse().unwrap())],
             ws_proxy: None,
             peers: vec![],
             peer_timeout: DEFAULT_PEER_TIMEOUT as Duration,
@@ -84,6 +192,10 @@ impl Default for Config {
             beacon_password: None,
             mode: Mode::Normal,
             switch_timeout: 300,
+            poll_timeout_ms: 50,
+            allow_snat: true,
+            no_direct_peers: false,
+            mtu: None,
             claims: vec![],
             auto_claim: true,
             port_forwarding: true,
@@ -135,8 +247,22 @@ impl Config {
         if let Some(val) = file.ifdown {
             self.ifdown = Some(val);
         }
-        if let Some(val) = file.listen {
-            self.listen = val;
+        // --listen 支持多个入口。新版配置文件用 listens (Vec<String>)；
+        // 旧版单字符串 listen 继续兼容。非法地址直接失败退出（启动阶段）。
+        if let Some(mut val) = file.listens {
+            let modes: Vec<ListenMode> = val
+                .into_iter()
+                .map(|s| parse_listen_mode(&s))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| fail!("Invalid listen in config file: {}", e))
+                .unwrap();
+            self.listen = modes;
+        } else if let Some(val) = file.listen {
+            self.listen = vec![try_fail!(
+                parse_listen_mode(&val),
+                "Invalid listen '{}' in config file: {}",
+                val
+            )];
         }
         if let Some(val) = file.ws_proxy {
             self.ws_proxy = Some(val);
@@ -215,6 +341,9 @@ impl Config {
         if !file.crypto.algorithms.is_empty() {
             self.crypto.algorithms = file.crypto.algorithms.clone();
         }
+        if file.crypto.rotate_interval != 0 {
+            self.crypto.rotate_interval = file.crypto.rotate_interval;
+        }
         if let Some(val) = file.hook {
             self.hook = Some(val)
         }
@@ -249,11 +378,21 @@ impl Config {
             self.ifup = Some(val);
         }
         self.advertise_addresses.append(&mut args.advertise_addresses);
+        if args.advertise_auto {
+            self.advertise_auto = true;
+        }
         if let Some(val) = args.ifdown {
             self.ifdown = Some(val);
         }
-        if let Some(val) = args.listen {
-            self.listen = val;
+        if !args.listen.is_empty() {
+            let modes: Vec<ListenMode> = args
+                .listen
+                .iter()
+                .map(|s| parse_listen_mode(s))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| fail!("Invalid --listen argument: {e}"))
+                .unwrap();
+            self.listen = modes;
         }
         if let Some(val) = args.ws_proxy {
             self.ws_proxy = Some(val);
@@ -282,6 +421,21 @@ impl Config {
         }
         if let Some(val) = args.switch_timeout {
             self.switch_timeout = val;
+        }
+        if let Some(val) = args.poll_timeout_ms {
+            self.poll_timeout_ms = val;
+        }
+        if let Some(val) = args.rotate_interval {
+            self.crypto.rotate_interval = val;
+        }
+        if let Some(false) = args.allow_snat {
+            self.allow_snat = false;
+        }
+        if args.no_direct_peers {
+            self.no_direct_peers = true;
+        }
+        if let Some(val) = args.mtu {
+            self.mtu = Some(val);
         }
         self.claims.append(&mut args.claims);
         if args.no_auto_claim {
@@ -365,7 +519,21 @@ impl Config {
             sni: self.sni.clone(),
             advertise_addresses: Some(self.advertise_addresses),
             keepalive: self.keepalive,
-            listen: Some(self.listen),
+            // 旧版单字符串兼容：取第一个入口
+            listen: self.listen.first().map(|m| match m {
+                ListenMode::Udp(addr) => addr.to_string(),
+                ListenMode::WebSocket { url } => url.clone(),
+            }),
+            // 新版多入口列表
+            listens: Some(
+                self.listen
+                    .iter()
+                    .map(|m| match m {
+                        ListenMode::Udp(addr) => addr.to_string(),
+                        ListenMode::WebSocket { url } => url.clone(),
+                    })
+                    .collect(),
+            ),
             ws_proxy: self.ws_proxy.clone(),
             mode: Some(self.mode),
             peer_timeout: Some(self.peer_timeout),
@@ -384,7 +552,7 @@ impl Config {
     pub fn get_keepalive(&self) -> Duration {
         match self.keepalive {
             Some(dur) => dur,
-            None => max(self.peer_timeout / 2 - 60, 1),
+            None => min(max(self.peer_timeout / 2 - 60, 1), KEEPALIVE_MAX),
         }
     }
 
@@ -463,13 +631,18 @@ pub struct Args {
     #[structopt(long)]
     pub no_auto_claim: bool,
 
+    /// Do not dial peers learned via peer-list gossip (force star topology via hub)
+    #[structopt(long = "no-direct-peers")]
+    pub no_direct_peers: bool,
+
     /// Name of the virtual device
     #[structopt(short, long)]
     pub device: Option<String>,
 
-    /// The port number (or ip:port) on which to listen for data
-    #[structopt(short, long)]
-    pub listen: Option<String>,
+    /// Listen address(es). Repeatable. Supports ws://, wss://, udp:// or plain IP:PORT (UDP).
+    /// Example: --listen ws://proxy.example.com:8080 --listen udp://0.0.0.0:3210
+    #[structopt(short = "l", long = "listen")]
+    pub listen: Vec<String>,
 
     /// Websocket proxy listen address IP:PORT (runs embedded in the VPN process)
     #[structopt(long = "ws-proxy")]
@@ -490,6 +663,26 @@ pub struct Args {
     /// Switch table entry timeout in seconds
     #[structopt(long)]
     pub switch_timeout: Option<Duration>,
+
+    /// Poll wait timeout in milliseconds for the event loop (default: 50)
+    #[structopt(long)]
+    pub poll_timeout_ms: Option<u32>,
+
+    /// Key rotation interval in seconds (0 = disabled). Lets you toggle periodic
+    /// rekeying at runtime without recompiling.
+    #[structopt(long)]
+    pub rotate_interval: Option<usize>,
+
+    /// Allow SNAT/NAT address change handling (default: true). Use --allow-snat=false to disable.
+    #[structopt(long)]
+    pub allow_snat: Option<bool>,
+
+    /// MTU for the virtual TUN/TAP interface (e.g. --mtu 1380).
+    /// When omitted, MTU is derived automatically from the default route MTU
+    /// minus crypto/encapsulation overhead. On Windows, a fixed MTU of 1380
+    /// is recommended to avoid IP fragmentation through WebSocket + cloudflared.
+    #[structopt(long)]
+    pub mtu: Option<usize>,
 
     /// The file path or |command to store the beacon
     #[structopt(long)]
@@ -531,6 +724,11 @@ pub struct Args {
     /// A list of IP Addresses to advertise as our external address(s)
     #[structopt(long = "advertise_addresses", use_delimiter = true)]
     pub advertise_addresses: Vec<String>,
+
+    /// Automatically enumerate local active network cards' IPv4/IPv6 unicast
+    /// addresses and advertise them (excludes the vpncloud virtual interface).
+    #[structopt(long = "advertise_auto")]
+    pub advertise_auto: bool,
 
     /// A command to setup the network interface
     #[structopt(long)]
@@ -683,6 +881,8 @@ pub struct ConfigFile {
 
     pub crypto: CryptoConfig,
     pub listen: Option<String>,
+    /// 新版：多监听入口列表（每个可带 ws:///wss:///udp:// 前缀）
+    pub listens: Option<Vec<String>>,
     pub ws_proxy: Option<String>,
     pub peers: Option<Vec<String>>,
     pub peer_timeout: Option<Duration>,
@@ -755,8 +955,13 @@ statsd:
             advertise_addresses: Some(vec!["192.168.0.1".to_string(), "192.168.1.1".to_string()]),
             ifup: Some("ifconfig $IFNAME 10.0.1.1/16 mtu 1400 up".to_string()),
             ifdown: Some("true".to_string()),
-            crypto: CryptoConfig::default(),
+            crypto: {
+                let mut c = CryptoConfig::default();
+                c.rotate_interval = 120; // 120s default rotation (was 0 = disabled)
+                c
+            },
             listen: None,
+            listens: None,
             peers: Some(vec!["remote.machine.foo:3210".to_string(), "remote.machine.bar:3210".to_string()]),
             peer_timeout: Some(600),
             keepalive: Some(840),
@@ -810,6 +1015,7 @@ fn config_merge() {
         ifdown: Some("true".to_string()),
         crypto: CryptoConfig::default(),
         listen: None,
+        listens: None,
         peers: Some(vec!["remote.machine.foo:3210".to_string(), "remote.machine.bar:3210".to_string()]),
         peer_timeout: Some(600),
         keepalive: Some(840),
@@ -849,9 +1055,10 @@ fn config_merge() {
             ipv6: None,
             sni: None,
             advertise_addresses: vec![],
+            advertise_auto: false,
             ifup: Some("ifconfig $IFNAME 10.0.1.1/16 mtu 1400 up".to_string()),
             ifdown: Some("true".to_string()),
-            listen: "3210".to_string(),
+            listen: vec![ListenMode::Udp("0.0.0.0:3210".parse().unwrap())],
             peers: vec!["remote.machine.foo:3210".to_string(), "remote.machine.bar:3210".to_string()],
             peer_timeout: 600,
             keepalive: Some(840),
@@ -879,7 +1086,7 @@ fn config_merge() {
         ifup: Some("ifconfig $IFNAME 10.0.1.2/16 mtu 1400 up".to_string()),
         ifdown: Some("ifconfig $IFNAME down".to_string()),
         password: Some("anothersecret".to_string()),
-        listen: Some("[::]:3211".to_string()),
+        listen: vec!["[::]:3211".to_string()],
         peer_timeout: Some(1801),
         keepalive: Some(850),
         switch_timeout: Some(301),
@@ -911,11 +1118,13 @@ fn config_merge() {
             ipv6: None,
             sni: None,
             advertise_addresses: vec![],
+            advertise_auto: false,
+            mtu: None,
 
             ifup: Some("ifconfig $IFNAME 10.0.1.2/16 mtu 1400 up".to_string()),
             ifdown: Some("ifconfig $IFNAME down".to_string()),
             crypto: CryptoConfig { password: Some("anothersecret".to_string()), ..CryptoConfig::default() },
-            listen: "[::]:3211".to_string(),
+            listen: vec![ListenMode::Udp("[::]:3211".parse().unwrap())],
             peers: vec![
                 "remote.machine.foo:3210".to_string(),
                 "remote.machine.bar:3210".to_string(),
@@ -942,7 +1151,10 @@ fn config_merge() {
             hook: None,
             hooks: HashMap::new(),
             ws_proxy: None,
-            insecure: false
+            insecure: false,
+            poll_timeout_ms: 50,
+            allow_snat: true,
+            no_direct_peers: false,
         }
     );
 }
